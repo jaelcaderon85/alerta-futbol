@@ -32,10 +32,13 @@ import requests
 
 LIGAS = {
     'col.1': 'Liga BetPlay',
+    'col.copa': 'Copa Colombia',
     'eng.1': 'Premier League',
     'esp.1': 'LaLiga',
+    'esp.2': 'La Liga B',
     'uefa.nations': 'Uefa Nationals League',
     'ger.1': 'Bundesliga Alemania',
+    'ger.2': 'Bundesliga Alemania 2',
     'ita.1': 'Italia Seria A',
     'fra.1': 'Francia Liga 1',
     'uefa.champions': 'UEFA Champions League',
