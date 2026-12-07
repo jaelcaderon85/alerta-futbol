@@ -2,8 +2,8 @@
 Alerta de estadísticas entre el minuto 30 y 44 del primer tiempo -> Telegram (GitHub Actions)
 
 Cada ejecución es CORTA (sin esperas): consulta ESPN, mira qué partidos están en vivo,
-envía las estadísticas de los que van entre el minuto 30 y el 44 del 1er tiempo y que
-todavía no se hayan enviado, y termina. Se dispara cada pocos minutos (cron-job.org
+envía las estadísticas de los que van 0-0 entre el minuto 30 y el 44 del 1er tiempo (con
+un índice de probabilidad de gol) y que todavía no se hayan enviado, y termina. Se dispara cada pocos minutos (cron-job.org
 y, de respaldo, el cron de GitHub), así que si una ejecución falla o se salta, la
 siguiente cubre el partido.
 
@@ -17,6 +17,7 @@ Uso manual:
     python alerta_30min.py             # ejecución normal
     python alerta_30min.py --probar    # solo envía un mensaje de prueba
     python alerta_30min.py --simular   # no envía ni guarda: imprime lo que haría
+    python alerta_30min.py --validar   # comprueba qué ligas de LIGAS responden en ESPN
 """
 import argparse
 import json
@@ -42,14 +43,53 @@ LIGAS = {
     'por.1': 'Portugal Liga 1',
     'bra.1': 'Brasil Seria A',
     'usa.1': 'Usa Mls',
+    # --- Copas europeas y otras ligas de Europa ---
+    'uefa.europa': 'UEFA Europa League',
+    'uefa.europa.conf': 'UEFA Conference League',
+    'eng.2': 'Inglaterra Championship',
+    'tur.1': 'Turquía Süper Lig',
+    'bel.1': 'Bélgica Pro League',
+    'sco.1': 'Escocia Premiership',
+    'gre.1': 'Grecia Super League',
+    'sui.1': 'Suiza Super League',
+    'aut.1': 'Austria Bundesliga',
+    'den.1': 'Dinamarca Superliga',
+    'nor.1': 'Noruega Eliteserien',
+    'swe.1': 'Suecia Allsvenskan',
+    # --- América ---
+    'conmebol.libertadores': 'Copa Libertadores',
+    'conmebol.sudamericana': 'Copa Sudamericana',
+    'concacaf.champions': 'Concacaf Champions Cup',
+    'arg.1': 'Argentina Liga Profesional',
+    'mex.1': 'México Liga MX',
+    'chi.1': 'Chile Primera División',
+    'uru.1': 'Uruguay Primera División',
+    'ecu.1': 'Ecuador LigaPro',
+    'per.1': 'Perú Liga 1',
+    # --- Asia / Oceanía ---
+    'jpn.1': 'Japón J1 League',
+    'ksa.1': 'Arabia Saudita Pro League',
+    'chn.1': 'China Super League',
+    'aus.1': 'Australia A-League',
 }
 
 TZ_LOCAL = timezone(timedelta(hours=-5))      # Colombia: UTC-5 fijo
 MINUTO_OBJETIVO = 30        # desde este minuto del 1er tiempo se envía
 MINUTO_MAX_ENVIO = 44       # pasado este minuto ya no se envía (alerta tardía)
+SOLO_CERO_CERO = True       # solo se envían partidos que van 0-0 en ese momento
 HORA_AGENDA = (6, 9)        # la agenda del día se envía en la primera ejecución entre las 06:00 y las 08:59
 DIAS_ESTADO = 3             # días que se conserva el historial de enviados
-HILOS = 6
+HILOS = 12
+
+# Índice de "presión de gol" (xG estimado con las estadísticas que da ESPN).
+# Pesos aproximados por acción; son un punto de partida, conviene calibrarlos
+# con los resultados reales (ver README / mensaje de la sesión).
+PESO_TIRO_ARCO = 0.30       # xG aprox. de un tiro al arco
+PESO_TIRO_OTRO = 0.06       # xG aprox. de un tiro fuera o bloqueado
+PESO_CORNER = 0.03          # xG aprox. de un córner ganado
+UMBRAL_ALTA = 1.3           # xG proyectado al minuto 45 -> probabilidad ALTA
+UMBRAL_MEDIA = 0.8          # xG proyectado al minuto 45 -> probabilidad MEDIA
+SOLO_PRESION_ALTA = False   # True = además de 0-0, enviar solo si la presión es ALTA o MEDIA
 
 BASE = 'https://site.api.espn.com/apis/site/v2/sports/soccer'
 ESTADO = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'enviados.json')
@@ -265,13 +305,73 @@ def en_vivo_liga(codigo, nombre):
     return list(vivos.values())
 
 
+def es_cero_cero(p):
+    """True si el marcador es 0-0 (el marcador de ESPN llega como texto)."""
+    try:
+        return int(p['g_l']) == 0 and int(p['g_v']) == 0
+    except (TypeError, ValueError):
+        return False
+
+
 def toca_enviar(p):
+    if SOLO_CERO_CERO and not es_cero_cero(p):
+        return False
     return (p['periodo'] == 1 and p['minuto'] is not None
             and MINUTO_OBJETIVO <= p['minuto'] <= MINUTO_MAX_ENVIO)
 
 
+def num(v):
+    """Convierte un displayValue de ESPN ('12', '54.3', '54%') a número; None si no se puede."""
+    try:
+        return float(str(v).replace('%', '').strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def indice_gol(stats, p):
+    """Estima qué tan cerca está de caer un gol a partir de las estadísticas.
+
+    xG estimado = tiros al arco * 0.30 + otros tiros * 0.06 + córners * 0.03,
+    sumando ambos equipos y proyectado al minuto 45. Devuelve None si ESPN no
+    trae tiros para el partido.
+    """
+    def dato(clave, equipo):
+        return num(stats.get(clave, {}).get('v', {}).get(equipo))
+
+    por_equipo = {}
+    for lado, eq in (('local', p['id_l']), ('visita', p['id_v'])):
+        tiros, arco, corners = dato('totalShots', eq), dato('shotsOnTarget', eq), dato('wonCorners', eq)
+        if tiros is None and arco is None:
+            return None
+        tiros, arco, corners = tiros or 0, arco or 0, corners or 0
+        xg = arco * PESO_TIRO_ARCO + max(tiros - arco, 0) * PESO_TIRO_OTRO + corners * PESO_CORNER
+        por_equipo[lado] = {'xg': xg, 'tiros': tiros, 'arco': arco, 'corners': corners}
+
+    minuto = max(p['minuto'] or MINUTO_OBJETIVO, 1)
+    total = por_equipo['local']['xg'] + por_equipo['visita']['xg']
+    proy = total * 45 / minuto
+    if proy >= UMBRAL_ALTA:
+        nivel, icono = 'ALTA', '🔥'
+    elif proy >= UMBRAL_MEDIA:
+        nivel, icono = 'MEDIA', '🟡'
+    else:
+        nivel, icono = 'BAJA', '🧊'
+    # Quién genera más peligro (solo si la diferencia es clara)
+    xl, xv = por_equipo['local']['xg'], por_equipo['visita']['xg']
+    if total > 0 and abs(xl - xv) / total >= 0.25:
+        domina = p['local'] if xl > xv else p['visita']
+    else:
+        domina = None
+    return {'nivel': nivel, 'icono': icono, 'xg': total, 'proy': proy,
+            'domina': domina, 'equipos': por_equipo}
+
+
 def enviar_estadisticas(p):
-    """Trae las estadísticas del partido y las envía. True si se envió."""
+    """Trae las estadísticas del partido y las envía.
+
+    True = enviado, False = falló (se reintenta), None = descartado por el filtro
+    de presión (se vuelve a evaluar en la próxima ejecución mientras siga en ventana).
+    """
     data = get_json(f"{BASE}/{p['cod']}/summary?event={p['id']}")
     if not data:
         return False
@@ -291,6 +391,18 @@ def enviar_estadisticas(p):
     if not orden:
         return enviar_telegram(esc(cabecera) + '\nSin estadísticas disponibles todavía.', html=True)
 
+    ind = indice_gol(stats, p)
+    if SOLO_PRESION_ALTA and ind and ind['nivel'] == 'BAJA':
+        return None
+
+    if ind:
+        cabecera += (f"{ind['icono']} Probabilidad de gol: {ind['nivel']} "
+                     f"(xG≈{ind['xg']:.2f}, proy. al 45': {ind['proy']:.2f})\n")
+        if ind['domina']:
+            cabecera += f"🎯 Mayor peligro: {ind['domina']}\n"
+    else:
+        cabecera += '📊 Sin tiros registrados: no se puede estimar la probabilidad de gol.\n'
+
     tabla = ''
     for k in orden:
         e = stats[k]
@@ -300,6 +412,22 @@ def enviar_estadisticas(p):
     return enviar_telegram(msg, html=True)
 
 
+def validar_ligas():
+    """Comprueba qué códigos de LIGAS responden en ESPN. Uso: python alerta_30min.py --validar"""
+    hoy = datetime.now(timezone.utc).date()
+    def uno(item):
+        codigo, nombre = item
+        data = get_json(f'{BASE}/{codigo}/scoreboard?dates={hoy:%Y%m%d}', intentos=1)
+        return codigo, nombre, data is not None
+    with ThreadPoolExecutor(max_workers=HILOS) as ex:
+        res = list(ex.map(uno, LIGAS.items()))
+    malas = [(c, n) for c, n, ok in res if not ok]
+    for c, n, ok in res:
+        print(f"{'OK ' if ok else 'FALLA'} {c:<24} {n}")
+    print(f'\n{len(res) - len(malas)} de {len(res)} ligas responden.')
+    return not malas
+
+
 # ------------------------------------ Main ------------------------------------
 
 def main():
@@ -307,8 +435,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--probar', action='store_true', help='envía un mensaje de prueba y termina')
     ap.add_argument('--simular', action='store_true', help='no envía ni guarda; imprime lo que haría')
+    ap.add_argument('--validar', action='store_true', help='comprueba qué ligas de LIGAS responden en ESPN y termina')
     args = ap.parse_args()
     SIMULAR = args.simular
+
+    if args.validar:
+        sys.exit(0 if validar_ligas() else 1)
 
     if args.probar:
         ok = enviar_telegram('✅ Prueba desde GitHub Actions: el bot está conectado.')
@@ -345,10 +477,13 @@ def main():
     for p in vivos:
         if p['id'] in estado['partidos'] or not toca_enviar(p):
             continue
-        if enviar_estadisticas(p):
+        r = enviar_estadisticas(p)
+        if r:
             estado['partidos'][p['id']] = ahora.isoformat()
             cambio = True
             log(f"  enviado: {p['local']} vs {p['visita']}")
+        elif r is None:
+            log(f"  descartado por presión baja: {p['local']} vs {p['visita']}")
         else:
             log(f"  no se pudo enviar {p['local']} vs {p['visita']}; se reintenta en la próxima ejecución")
 
