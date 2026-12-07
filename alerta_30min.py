@@ -68,8 +68,7 @@ LIGAS = {
     'per.1': 'Perú Liga 1',
     # --- Asia / Oceanía ---
     'jpn.1': 'Japón J1 League',
-    'kor.1': 'Corea K League 1',
-    'sau.1': 'Arabia Saudita Pro League',
+    'ksa.1': 'Arabia Saudita Pro League',
     'chn.1': 'China Super League',
     'aus.1': 'Australia A-League',
 }
